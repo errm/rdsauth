@@ -2,6 +2,8 @@ package mysql
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -181,6 +183,99 @@ func TestConcurrentTokenProvider(t *testing.T) {
 			t.Errorf("unexpected error: %v", err)
 		}
 	}
+}
+
+func TestTokenExpiryNotExtendedByCredentialExpiry(t *testing.T) {
+	mysqlConfig := mysql.Config{
+		Addr: "prod-instance.us-east-1.rds.amazonaws.com:3306",
+		User: "admin",
+	}
+	creds := &expiringCredentials{expires: []time.Time{time.Now().Add(6 * time.Hour)}}
+	ct := &cachedToken{
+		awsConfig:   aws.Config{Credentials: creds},
+		mutex:       &sync.RWMutex{},
+		gracePeriod: time.Minute,
+	}
+	err := ct.get(t.Context(), &mysqlConfig)
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	if !ct.expires.Before(time.Now().Add(16*time.Minute)) || !ct.expires.After(time.Now().Add(14*time.Minute)) {
+		t.Fatalf("expected token expiry %v to be the token lifetime", ct.expires)
+	}
+}
+
+func TestTokenExpiryCappedBySigningCredentialExpiry(t *testing.T) {
+	mysqlConfig := mysql.Config{
+		Addr: "prod-instance.us-east-1.rds.amazonaws.com:3306",
+		User: "admin",
+	}
+	firstExpires := time.Now().Add(5 * time.Minute).Truncate(time.Second)
+	creds := &expiringCredentials{expires: []time.Time{firstExpires, time.Now().Add(6 * time.Hour)}}
+	ct := &cachedToken{
+		awsConfig:   aws.Config{Credentials: creds},
+		mutex:       &sync.RWMutex{},
+		gracePeriod: time.Minute,
+	}
+	err := ct.get(t.Context(), &mysqlConfig)
+	if err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	if !strings.Contains(ct.token, expiringCredentialsAccessKey(0)) {
+		t.Fatalf("expected token to be signed with the credentials whose expiry was used, got %s", ct.token)
+	}
+	if !ct.expires.Equal(firstExpires) {
+		t.Fatalf("expected token expiry %v, got %v", firstExpires, ct.expires)
+	}
+}
+
+func TestCredentialRetrievalErrorKeepsCachedToken(t *testing.T) {
+	mysqlConfig := mysql.Config{
+		Addr: "prod-instance.us-east-1.rds.amazonaws.com:3306",
+		User: "admin",
+	}
+	expires := time.Now().Add(30 * time.Second)
+	ct := &cachedToken{
+		awsConfig:   aws.Config{Credentials: &failingCredentials{}},
+		mutex:       &sync.RWMutex{},
+		token:       "stale token",
+		expires:     expires,
+		gracePeriod: time.Minute,
+	}
+	err := ct.get(t.Context(), &mysqlConfig)
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if ct.token != "stale token" || !ct.expires.Equal(expires) {
+		t.Fatalf("expected cached token to be unchanged, got %q expiring at %v", ct.token, ct.expires)
+	}
+}
+
+type expiringCredentials struct {
+	expires []time.Time
+	calls   int
+}
+
+func expiringCredentialsAccessKey(i int) string {
+	return fmt.Sprintf("ASIAEXAMPLE%d", i)
+}
+
+func (e *expiringCredentials) Retrieve(ctx context.Context) (aws.Credentials, error) {
+	i := e.calls
+	e.calls++
+	return aws.Credentials{
+		AccessKeyID:     expiringCredentialsAccessKey(i),
+		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+		SessionToken:    "anExampleSessionToken",
+		CanExpire:       true,
+		Expires:         e.expires[i],
+	}, nil
+}
+
+type failingCredentials struct{}
+
+func (f *failingCredentials) Retrieve(ctx context.Context) (aws.Credentials, error) {
+	return aws.Credentials{}, errors.New("failed to retrieve credentials")
 }
 
 type staticCredentials struct {
