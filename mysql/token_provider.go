@@ -1,6 +1,6 @@
 // Package mysql provides a token provider for AWS RDS IAM database authentication.
 //
-//   - RDS IAM authentication tokens are valid for 15 minutes.
+//   - RDS IAM authentication tokens are valid for 15 minutes, or until the temporary credentials that signed them expire, whichever comes first.
 //   - IAM database authentication throttles connections at 200 new connections per second.
 //   - Connections that use the same authentication token are not throttled. It is recommended that you reuse authentication tokens when possible.
 //
@@ -140,19 +140,36 @@ func (ct *cachedToken) stale() bool {
 // This function is not safe for concurrent access and should be called
 // while holding the cache's write lock.
 func (ct *cachedToken) updateToken(ctx context.Context, c *mysql.Config) error {
-	var err error
-	if ct.token, err = auth.BuildAuthToken(
+	creds, err := ct.awsConfig.Credentials.Retrieve(ctx)
+	if err != nil {
+		return err
+	}
+
+	token, err := auth.BuildAuthToken(
 		ctx,
 		c.Addr,
 		ct.awsConfig.Region,
 		c.User,
-		ct.awsConfig.Credentials,
-	); err != nil {
+		aws.CredentialsProviderFunc(func(context.Context) (aws.Credentials, error) { return creds, nil }),
+	)
+	if err != nil {
 		return err
 	}
-	c.Passwd = ct.token
-	ct.expires, err = expiry(ct.token)
-	return err
+
+	expires, err := expiry(token)
+	if err != nil {
+		return err
+	}
+	// A zero Expires means the provider gave no usable expiry, so only the
+	// token's own lifetime applies.
+	if creds.CanExpire && !creds.Expires.IsZero() && creds.Expires.Before(expires) {
+		expires = creds.Expires
+	}
+
+	ct.token = token
+	ct.expires = expires
+	c.Passwd = token
+	return nil
 }
 
 // expiry parses the expiration time from an RDS authentication token.

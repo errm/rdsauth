@@ -3,7 +3,7 @@
 [![Go Reference](https://pkg.go.dev/badge/github.com/errm/rdsauth.svg)](https://pkg.go.dev/github.com/errm/rdsauth)
 [![CI](https://github.com/errm/rdsauth/actions/workflows/ci.yaml/badge.svg)](https://github.com/errm/rdsauth/actions/workflows/ci.yaml)
 
-* RDS IAM authentication tokens are valid for 15 minutes.
+* RDS IAM authentication tokens are valid for 15 minutes, or until the temporary credentials that signed them expire, whichever comes first.
 * IAM database authentication throttles connections at 200 new connections per second.
 * Connections that use the same authentication token are not throttled. It is recommended that you reuse authentication tokens when possible.
 
