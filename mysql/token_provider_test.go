@@ -251,6 +251,135 @@ func TestCredentialRetrievalErrorKeepsCachedToken(t *testing.T) {
 	}
 }
 
+func TestExpiryIgnoredWhenCredentialsCannotExpire(t *testing.T) {
+	mysqlConfig := mysql.Config{
+		Addr: "prod-instance.us-east-1.rds.amazonaws.com:3306",
+		User: "admin",
+	}
+	// Expires is set but CanExpire is false, so it must be ignored.
+	creds := &nonExpiringCredentials{expires: time.Now().Add(time.Minute)}
+	ct := &cachedToken{
+		awsConfig:   aws.Config{Credentials: creds},
+		mutex:       &sync.RWMutex{},
+		gracePeriod: time.Minute,
+	}
+	if err := ct.get(t.Context(), &mysqlConfig); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	if !ct.expires.After(time.Now().Add(14 * time.Minute)) {
+		t.Fatalf("expected token expiry %v to be the token lifetime", ct.expires)
+	}
+	if err := ct.get(t.Context(), &mysqlConfig); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	if creds.calls != 1 {
+		t.Fatalf("expected cached token to be reused, but credentials were retrieved %d times", creds.calls)
+	}
+}
+
+func TestCredentialsExpiringWithinGracePeriodAreNotCached(t *testing.T) {
+	mysqlConfig := mysql.Config{
+		Addr: "prod-instance.us-east-1.rds.amazonaws.com:3306",
+		User: "admin",
+	}
+	// Credentials with less lifetime left than the grace period: the token
+	// must be refreshed on every call rather than served from the cache.
+	soon := time.Now().Add(30 * time.Second).Truncate(time.Second)
+	creds := &expiringCredentials{expires: []time.Time{soon, soon, soon}}
+	ct := &cachedToken{
+		awsConfig:   aws.Config{Credentials: creds},
+		mutex:       &sync.RWMutex{},
+		gracePeriod: time.Minute,
+	}
+	for i := range 3 {
+		if err := ct.get(t.Context(), &mysqlConfig); err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+		if !strings.Contains(mysqlConfig.Passwd, expiringCredentialsAccessKey(i)) {
+			t.Fatalf("call %d: expected a freshly signed token, got %s", i, mysqlConfig.Passwd)
+		}
+		if !ct.expires.Equal(soon) {
+			t.Fatalf("call %d: expected token expiry %v, got %v", i, soon, ct.expires)
+		}
+	}
+	if creds.calls != 3 {
+		t.Fatalf("expected 3 credential retrievals, got %d", creds.calls)
+	}
+}
+
+func TestAlreadyExpiredCredentialsAreNotCached(t *testing.T) {
+	mysqlConfig := mysql.Config{
+		Addr: "prod-instance.us-east-1.rds.amazonaws.com:3306",
+		User: "admin",
+	}
+	past := time.Now().Add(-time.Minute).Truncate(time.Second)
+	creds := &expiringCredentials{expires: []time.Time{past, past}}
+	ct := &cachedToken{
+		awsConfig:   aws.Config{Credentials: creds},
+		mutex:       &sync.RWMutex{},
+		gracePeriod: time.Minute,
+	}
+	for i := range 2 {
+		if err := ct.get(t.Context(), &mysqlConfig); err != nil {
+			t.Fatalf("unexpected error: %s", err)
+		}
+		if !ct.expires.Equal(past) {
+			t.Fatalf("call %d: expected token expiry %v, got %v", i, past, ct.expires)
+		}
+		if !ct.stale() {
+			t.Fatalf("call %d: expected token signed with expired credentials to be stale", i)
+		}
+	}
+	if creds.calls != 2 {
+		t.Fatalf("expected 2 credential retrievals, got %d", creds.calls)
+	}
+}
+
+func TestFailedRefreshAfterCredentialsExpiryKeepsCachedToken(t *testing.T) {
+	mysqlConfig := mysql.Config{
+		Addr: "prod-instance.us-east-1.rds.amazonaws.com:3306",
+		User: "admin",
+	}
+	creds := &expiringCredentials{expires: []time.Time{time.Now().Add(30 * time.Second)}}
+	ct := &cachedToken{
+		awsConfig:   aws.Config{Credentials: creds},
+		mutex:       &sync.RWMutex{},
+		gracePeriod: time.Minute,
+	}
+	if err := ct.get(t.Context(), &mysqlConfig); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	token, expires := ct.token, ct.expires
+
+	ct.awsConfig.Credentials = &failingCredentials{}
+	mysqlConfig.Passwd = ""
+	if err := ct.get(t.Context(), &mysqlConfig); err == nil {
+		t.Fatal("expected error")
+	}
+	if ct.token != token || !ct.expires.Equal(expires) {
+		t.Fatalf("expected cached token to be unchanged, got %q expiring at %v", ct.token, ct.expires)
+	}
+	if mysqlConfig.Passwd != "" {
+		t.Fatalf("expected password not to be set on error, got %q", mysqlConfig.Passwd)
+	}
+}
+
+// nonExpiringCredentials reports an Expires time but CanExpire is false.
+type nonExpiringCredentials struct {
+	expires time.Time
+	calls   int
+}
+
+func (n *nonExpiringCredentials) Retrieve(ctx context.Context) (aws.Credentials, error) {
+	n.calls++
+	return aws.Credentials{
+		AccessKeyID:     "AKIAEXAMPLE",
+		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+		CanExpire:       false,
+		Expires:         n.expires,
+	}, nil
+}
+
 type expiringCredentials struct {
 	expires []time.Time
 	calls   int
