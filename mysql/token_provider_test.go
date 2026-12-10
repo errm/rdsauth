@@ -364,6 +364,32 @@ func TestFailedRefreshAfterCredentialsExpiryKeepsCachedToken(t *testing.T) {
 	}
 }
 
+func TestZeroCredentialExpiryIsIgnored(t *testing.T) {
+	mysqlConfig := mysql.Config{
+		Addr: "prod-instance.us-east-1.rds.amazonaws.com:3306",
+		User: "admin",
+	}
+	// CanExpire is true but Expires is unset, so there is no usable expiry.
+	creds := &expiringCredentials{expires: []time.Time{{}}}
+	ct := &cachedToken{
+		awsConfig:   aws.Config{Credentials: creds},
+		mutex:       &sync.RWMutex{},
+		gracePeriod: time.Minute,
+	}
+	if err := ct.get(t.Context(), &mysqlConfig); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	if !ct.expires.After(time.Now().Add(14 * time.Minute)) {
+		t.Fatalf("expected token expiry %v to be the token lifetime", ct.expires)
+	}
+	if err := ct.get(t.Context(), &mysqlConfig); err != nil {
+		t.Fatalf("unexpected error: %s", err)
+	}
+	if creds.calls != 1 {
+		t.Fatalf("expected cached token to be reused, but credentials were retrieved %d times", creds.calls)
+	}
+}
+
 // nonExpiringCredentials reports an Expires time but CanExpire is false.
 type nonExpiringCredentials struct {
 	expires time.Time

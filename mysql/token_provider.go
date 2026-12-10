@@ -160,7 +160,9 @@ func (ct *cachedToken) updateToken(ctx context.Context, c *mysql.Config) error {
 	if err != nil {
 		return err
 	}
-	if creds.CanExpire && creds.Expires.Before(expires) {
+	// A zero Expires means the provider gave no usable expiry, so only the
+	// token's own lifetime applies.
+	if creds.CanExpire && !creds.Expires.IsZero() && creds.Expires.Before(expires) {
 		expires = creds.Expires
 	}
 
