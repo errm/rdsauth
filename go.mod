@@ -1,6 +1,6 @@
 module github.com/errm/rdsauth
 
-go 1.24.4
+go 1.26.12
 
 require (
 	github.com/aws/aws-sdk-go-v2 v1.36.5
@@ -9,6 +9,6 @@ require (
 )
 
 require (
-	filippo.io/edwards25519 v1.1.0 // indirect
+	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/aws/smithy-go v1.22.4 // indirect
 )
